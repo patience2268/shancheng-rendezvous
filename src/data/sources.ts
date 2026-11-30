@@ -18,7 +18,7 @@ export const CULTURAL_SOURCES = {
   huangjuewan: {
     url:'https://www.cqnews.net/1/detail/1234121959840419840/web/content_1234121959840419840.html',
     title:'两江评 | “桥”！重庆何以架通世界',publisher:'华龙网',published:'2024-04-28',
-    supports:'报道中的5层20余条匝道和桥都背景；游戏简化为五层21路段，现实机动车立交不提供步行许可。',
+    supports:'报道中的5层20余条匝道和桥都背景；游戏改编为五层22节点、27段道路，现实机动车立交不提供步行许可。',
   },
   mountainCity: {
     url:'https://whlyw.cq.gov.cn/zwxx_221/bmdt/tzgg/202402/t20240205_12905896.html',

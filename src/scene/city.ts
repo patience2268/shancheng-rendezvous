@@ -2,7 +2,8 @@ import { terrainPads } from '../data/terrain';
 import { facadeLayout } from './buildings';
 import { roadEdges } from './road-edges';
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { batchStaticMeshes } from './batch';
+import { CameraMotion, cameraPath } from './camera-motion';
 import type { Level, RunState, Solid, Surface, Transport, Vec3 } from '../domain/types';
 import { bodyBlocked, heightAt } from '../movement/ground';
 import { compileRoads } from '../movement/roads';
@@ -57,6 +58,7 @@ export class CityScene {
   private manualOrbit = false;
   private rideCamera?: { key:string; transport:Transport; generation:number; saved:{yaw:number;baseYaw:number;offset:number;pitch:number;zoom:number;manual:boolean} };
   private cameraTransition = 0;
+  private manualTransition?:{duration:number;orbit:boolean;movementYaw:number;motion?:CameraMotion};
   private rideVehiclePosition?:Vec3;
   private colliders:CameraSolid[]=[];
   private cameraObstructed = false;
@@ -66,11 +68,17 @@ export class CityScene {
   private drag?: { id:number;x:number;y:number };
   private raycaster = new THREE.Raycaster();
   private blocking = new Set<THREE.Object3D>();
-  get movementYaw():number { return this.overview ? Math.PI/4 : this.yaw; }
+  get movementYaw():number { return this.manualTransition?.movementYaw??(this.overview ? Math.PI/4 : this.yaw); }
   get viewMode():'follow'|'overview'|'ride-overview' { return this.rideCamera?'ride-overview':this.overview ? 'overview' : 'follow'; }
   private pointerDown = (e:PointerEvent):void => {
     if(e.button!==0 || this.drag || this.overview || this.rideCamera || this.state?.paused)return;
     e.preventDefault();
+    if(this.manualTransition){
+      const direction=this.camera.position.clone().sub(this.cameraTarget);
+      this.yaw=Math.atan2(direction.x,direction.z);this.orbitOffset=wrapAngle(this.yaw-this.baseYaw);
+      this.pitch=THREE.MathUtils.clamp(Math.asin(direction.y/direction.length()),CAMERA_PITCH_MIN,CAMERA_PITCH_MAX);
+      this.manualTransition=undefined;
+    }
     this.drag={id:e.pointerId,x:e.clientX,y:e.clientY};
     this.renderer.domElement.setPointerCapture(e.pointerId);
     this.host.focus({preventScroll:true});
@@ -86,12 +94,24 @@ export class CityScene {
     const id=this.drag?.id;this.drag=undefined;
     if(id!==undefined&&this.renderer.domElement.hasPointerCapture(id))this.renderer.domElement.releasePointerCapture(id);
   };
-  setOverview(value:boolean):void { if(this.rideCamera)return;this.overview=value;this.pointerEnd();this.cameraReady=false; }
+  private beginCameraMotion(duration:number,orbit=false):void {
+    const movementYaw=this.movementYaw;
+    this.manualTransition=this.cameraReady&&!this.reducedMotion?{duration,orbit,movementYaw}:undefined;
+    this.cameraTransition=0;this.pointerEnd();
+  }
+  setOverview(value:boolean):void { if(this.rideCamera||value===this.overview)return;this.beginCameraMotion(.8);this.overview=value; }
   private defaultYaw():number {return this.level.id==='yangtze-cableway'||this.level.network?-Math.PI/2:0;}
-  recenter():void { if(this.rideCamera)return;this.manualOrbit=false;this.baseYaw=this.localYaw();this.orbitOffset=0;this.yaw=this.baseYaw;this.pitch=0.58;this.overview=false;this.cameraReady=false; }
+  recenter():void { if(this.rideCamera)return;this.beginCameraMotion(this.overview ? .8 : .45,!this.overview);this.manualOrbit=false;this.baseYaw=this.localYaw();this.orbitOffset=0;this.yaw=this.baseYaw;this.pitch=0.58;this.overview=false; }
   cameraInfo() {
     const p=this.camera.position.toArray() as Vec3;
-    return {mode:this.viewMode,yaw:this.movementYaw,baseYaw:this.baseYaw,pitch:this.pitch,offset:this.orbitOffset,position:p,target:this.cameraTarget.toArray(),blocked:this.cameraObstructed,inside:this.colliders.filter(c=>sphereInside(p,c)).map(c=>c.id),vehiclePosition:this.rideVehiclePosition,transitioning:this.cameraTransition>0,actor:this.walker.info(),actorVisible:this.actor.visible,shadows:this.renderer.shadowMap.enabled,lift:this.lift?.info(),escalator:this.escalator?.info()};
+    return {mode:this.viewMode,yaw:this.movementYaw,baseYaw:this.baseYaw,pitch:this.pitch,offset:this.orbitOffset,position:p,target:this.cameraTarget.toArray(),blocked:this.cameraObstructed,inside:this.colliders.filter(c=>sphereInside(p,c)).map(c=>c.id),vehiclePosition:this.rideVehiclePosition,transitioning:this.cameraTransition>0||!!this.manualTransition,actor:this.walker.info(),actorVisible:this.actor.visible,shadows:this.renderer.shadowMap.enabled,lift:this.lift?.info(),escalator:this.escalator?.info()};
+  }
+  boundaryInfo(){
+    return this.staticRoot.children.filter(o=>o.userData.fadePolicy==='fixed').map(o=>{
+      const mesh=o as THREE.Mesh<THREE.BufferGeometry,THREE.MeshStandardMaterial>,color=mesh.geometry.getAttribute('color');
+      const tints=new Set<string>();for(let i=0;i<color.count;i++)tints.add([color.getX(i),color.getY(i),color.getZ(i)].map(v=>v.toFixed(3)).join(','));
+      return{side:mesh.material.side,opacity:mesh.material.opacity,depthWrite:mesh.material.depthWrite,depthTest:mesh.material.depthTest,tints:tints.size};
+    });
   }
   private fadeMeshes: {mesh:THREE.Mesh;minY:number;material:THREE.MeshStandardMaterial}[] = [];
   constructor(private host:HTMLElement,readonly level:Level,onFrame:(dt:number)=>void,onLost:()=>void) {
@@ -443,27 +463,7 @@ export class CityScene {
     }
   }
   private batch():void {
-    this.staticRoot.updateMatrixWorld(true);
-    const groups=new Map<string,THREE.Mesh[]>();
-    this.staticRoot.traverse(o=>{
-      if(o instanceof THREE.Mesh&&o.material instanceof THREE.MeshStandardMaterial){
-        const bounds=new THREE.Box3().setFromObject(o),minY=bounds.min.y,center=bounds.getCenter(new THREE.Vector3());
-        const key=Math.floor(minY/5)+':'+Math.floor(center.x/12)+':'+Math.floor(center.z/12);
-        if(!groups.has(key))groups.set(key,[]);groups.get(key)!.push(o);
-      }
-    });
-    for(const group of groups.values()){
-      const geos=group.map(m=>{const g=m.geometry.index?m.geometry.toNonIndexed():m.geometry.clone();g.deleteAttribute('uv');g.applyMatrix4(m.matrixWorld);
-        const color=(m.material as THREE.MeshStandardMaterial).color,colors=new Float32Array(g.getAttribute('position').count*3);
-        for(let i=0;i<colors.length;i+=3){colors[i]=color.r;colors[i+1]=color.g;colors[i+2]=color.b;}
-        g.setAttribute('color',new THREE.BufferAttribute(colors,3));return g;});
-      const combined=mergeGeometries(geos,false);geos.forEach(g=>g.dispose());if(!combined)continue;
-      const material=new THREE.MeshStandardMaterial({vertexColors:true,roughness:0.88,flatShading:true});
-      const mesh=new THREE.Mesh(combined,material);combined.computeBoundingBox();
-      mesh.castShadow=true;mesh.receiveShadow=true;
-      this.fadeMeshes.push({mesh,minY:combined.boundingBox!.min.y,material});
-      group.forEach(m=>{m.removeFromParent();m.geometry.dispose();});this.staticRoot.add(mesh);
-    }
+    this.fadeMeshes=batchStaticMeshes(this.staticRoot);
   }
   update(state:RunState,reducedMotion:boolean):boolean {
     this.state=state;this.reducedMotion=reducedMotion;
@@ -472,6 +472,7 @@ export class CityScene {
     const t=state.ride?this.level.transports.find(t=>t.id===state.ride!.serviceId):undefined;
     const key=t&&(t.kind==='rail'||t.kind==='cableway')?state.generation+':'+state.ride!.id:undefined;
     if(key===this.rideCamera?.key)return false;
+    this.manualTransition=undefined;
     if(this.rideCamera){
       const prior=this.rideCamera;
       this.yaw=prior.saved.yaw;this.baseYaw=prior.saved.baseYaw;this.orbitOffset=prior.saved.offset;
@@ -574,9 +575,9 @@ export class CityScene {
   private updateCamera(dt:number):void {
     const s=this.state;if(!s)return;
     if(s.paused)this.pointerEnd();
-    if(s.generation!==this.cameraGeneration){this.cameraGeneration=s.generation;this.cameraReady=false;this.parkedVehiclePaths.clear();}
+    if(s.generation!==this.cameraGeneration){this.cameraGeneration=s.generation;this.cameraReady=false;this.manualTransition=undefined;this.parkedVehiclePaths.clear();}
     // Regional framing changes only while the player is standing, keeping held movement axes stable.
-    if(!s.moving&&!s.paused&&!this.drag&&!this.overview&&!this.rideCamera&&!this.manualOrbit){
+    if(!s.moving&&!s.paused&&!this.drag&&!this.overview&&!this.rideCamera&&!this.manualOrbit&&!this.manualTransition){
       const next=this.localYaw(),step=this.reducedMotion?1:1-Math.exp(-3*Math.max(0,dt));
       this.baseYaw+=wrapAngle(next-this.baseYaw)*step;
     }
@@ -593,7 +594,7 @@ export class CityScene {
     }else if(this.overview){
       const range=Math.max(this.level.viewSize*1.05,(this.level.network?98:this.level.id==='yangtze-cableway'?55:42)/(this.width/this.height))/this.zoom;
       desired=target.clone().add(new THREE.Vector3(0.56,0.76,0.56).multiplyScalar(range));
-      if(this.cameraReady&&!this.reducedMotion)desired.lerpVectors(this.camera.position,desired,1-Math.exp(-10*Math.max(0,dt)));
+      if(this.cameraReady&&!this.reducedMotion&&!this.manualTransition)desired.lerpVectors(this.camera.position,desired,1-Math.exp(-10*Math.max(0,dt)));
     }else{
       const range=this.followDistance(s.position)/this.zoom;
       const framing=followOrbit(s.position,this.yaw,this.pitch,range,this.colliders);target.set(...framing.target);
@@ -601,7 +602,7 @@ export class CityScene {
       const result=resolveFollowCamera(framing.target,framing.desired,this.colliders);
       this.cameraObstructed=result.fraction<1||!!result.occluded;
       desired=new THREE.Vector3(...result.position);
-      if(this.cameraReady&&!this.reducedMotion&&this.camera.position.distanceTo(target)<25){
+      if(this.cameraReady&&!this.reducedMotion&&!this.manualTransition&&this.camera.position.distanceTo(target)<25){
         const blend=1-Math.exp(-12*Math.max(0,dt)),smooth=this.camera.position.clone().lerp(desired,blend);
         const direction=smooth.clone().sub(target),distance=direction.length();
         const pitch=THREE.MathUtils.clamp(Math.asin(direction.y/Math.max(0.01,distance)),CAMERA_PITCH_MIN,CAMERA_PITCH_MAX);
@@ -617,14 +618,23 @@ export class CityScene {
         desired.set(...close.position);
       }
     }
-    if(this.cameraTransition>0&&this.cameraReady&&!this.reducedMotion){
+    if(this.manualTransition&&this.cameraReady&&!this.reducedMotion){
+      const request=this.manualTransition;
+      if(!request.motion){
+        const path=cameraPath(this.camera.position.toArray() as Vec3,desired.toArray() as Vec3,this.colliders,request.orbit?target.toArray() as Vec3:undefined);
+        request.motion=new CameraMotion(path,this.cameraTarget.toArray() as Vec3,request.duration,this.colliders);
+      }
+      const frame=request.motion.sample(dt,target.toArray() as Vec3);
+      desired.set(...frame.position);target.set(...frame.target);
+      if(frame.done)this.manualTransition=undefined;
+    }else if(this.cameraTransition>0&&this.cameraReady&&!this.reducedMotion){
       const blend=1-Math.exp(-7*Math.max(0,dt)),candidate=this.camera.position.clone().lerp(desired,blend);
       const travel=sweepCamera(this.camera.position.toArray() as Vec3,candidate.toArray() as Vec3,this.colliders);
       if(travel.fraction===1&&!this.colliders.some(c=>sphereInside(candidate.toArray() as Vec3,c))){
         desired=candidate;target=this.cameraTarget.clone().lerp(target,blend);
       }
       this.cameraTransition=Math.max(0,this.cameraTransition-dt);
-    }else if(this.reducedMotion)this.cameraTransition=0;
+    }else if(this.reducedMotion){this.cameraTransition=0;this.manualTransition=undefined;}
     this.cameraTarget.copy(target);this.camera.position.copy(desired);
     this.camera.lookAt(this.cameraTarget);this.camera.updateMatrixWorld();this.cameraReady=true;this.blocking.clear();
     // Local fading is reserved for a visible obstruction to the body, not whole height layers.
@@ -667,7 +677,7 @@ export class CityScene {
     const flip=local.z<0?1:-1;
     return{x:(v.x+1)*this.width/2,y:(1-v.y)*this.height/2,visible,dx:v.x*flip,dy:-v.y*flip};
   }
-  setZoom(factor:number):void {if(this.rideCamera)return;this.zoom=Math.max(0.75,Math.min(1.55,factor));this.cameraReady=false;}
+  setZoom(factor:number):void {if(this.rideCamera)return;this.beginCameraMotion(.35);this.zoom=Math.max(0.75,Math.min(1.55,factor));}
   setCutaway(value:boolean):void {this.forceCutaway=value;}
   setQuality(low:boolean):void {
     this.lowQuality=low;this.renderer.shadowMap.enabled=!low;this.sun.shadow.needsUpdate=!low;
@@ -675,7 +685,7 @@ export class CityScene {
   }
   private resize():void {
     this.width=Math.max(1,this.host.clientWidth);this.height=Math.max(1,this.host.clientHeight);this.renderer.setSize(this.width,this.height);
-    this.camera.aspect=this.width/this.height;this.camera.updateProjectionMatrix();this.camera.updateMatrixWorld();this.cameraReady=false;
+    this.camera.aspect=this.width/this.height;this.camera.updateProjectionMatrix();this.camera.updateMatrixWorld();this.cameraReady=false;this.manualTransition=undefined;
   }
   dispose():void {
     this.pointerEnd();

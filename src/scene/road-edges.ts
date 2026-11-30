@@ -36,5 +36,7 @@ export function roadEdges(level: Level): THREE.Mesh[] {
   }
   const geometry=new THREE.BufferGeometry();geometry.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));geometry.setAttribute('color',new THREE.Float32BufferAttribute(colors,3));geometry.setIndex(indices);geometry.computeVertexNormals();
   const deck=new THREE.BufferGeometry();deck.setAttribute('position',new THREE.Float32BufferAttribute(sides,3));deck.setIndex(sideIndices);deck.computeVertexNormals();
-  return [new THREE.Mesh(geometry,new THREE.MeshStandardMaterial({vertexColors:true,roughness:.92,flatShading:true,side:THREE.DoubleSide})),new THREE.Mesh(deck,new THREE.MeshStandardMaterial({color:'#c3baa3',roughness:1,flatShading:true,side:THREE.DoubleSide}))];
+  const meshes=[new THREE.Mesh(geometry,new THREE.MeshStandardMaterial({vertexColors:true,roughness:.92,flatShading:true,side:THREE.DoubleSide})),new THREE.Mesh(deck,new THREE.MeshStandardMaterial({color:'#c3baa3',roughness:1,flatShading:true,side:THREE.DoubleSide}))];
+  for(const mesh of meshes){mesh.userData.fadePolicy='fixed';mesh.userData.roadBoundary=true;}
+  return meshes;
 }

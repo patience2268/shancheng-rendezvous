@@ -400,6 +400,7 @@ if(import.meta.env.DEV&&new URLSearchParams(location.search).has('test')){
     load:(id:LevelId)=>enterLevel(id),
     pause:()=>openPanel('pause'),
     camera:()=>scene?.cameraInfo(),
+    boundaries:()=>scene?.boundaryInfo(),
     signs:()=>scene?.signInfo(),
     auditCamera:()=>scene?.auditCamera(),
     road:(id:string)=>level?.network?structuredClone(compileRoads(level.network).roads.find(r=>r.road.id===id)?.points):undefined,
